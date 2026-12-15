@@ -1,8 +1,11 @@
-"""截圖選取框：先出現預設框線，使用者可移動 / 調整大小 / 重新框選，再選擇複製或另存。"""
+"""範圍選取框：先出現預設框線，使用者可移動 / 調整大小 / 重新框選，再按下方按鈕確定。
+
+截圖（複製 / 另存）與檢驗表圖示範圍共用；按鈕由 start() 指定。
+"""
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
 
 from app.ui import icons
@@ -12,6 +15,7 @@ MIN_SIZE = 12
 ACCENT = QColor("#00c853")
 ACTION_COPY = "copy"
 ACTION_SAVE = "save"
+SNAPSHOT_ACTIONS = [(ACTION_COPY, "複製到剪貼簿", "copy"), (ACTION_SAVE, "另存 PNG", "save")]
 
 # 控制點：(x 位置 0/0.5/1, y 位置 0/0.5/1)
 _HANDLES = {
@@ -27,7 +31,7 @@ _CURSORS = {
 
 
 class SnapshotOverlay(QWidget):
-  confirmed = Signal(QRect, str)  # viewport 座標的範圍、動作（copy / save）
+  confirmed = Signal(QRect, str)  # viewport 座標的範圍、動作（按鈕代號）
   cancelled = Signal()
 
   def __init__(self, parent: QWidget):
@@ -45,27 +49,41 @@ class SnapshotOverlay(QWidget):
     lay.setSpacing(6)
     self.size_label = QLabel()
     self.size_label.setObjectName("Muted")
-    copy = QPushButton(icons.icon("copy"), "複製到剪貼簿")
-    save = QPushButton(icons.icon("save"), "另存 PNG")
-    cancel = QPushButton("取消")
-    for b in (copy, save, cancel):
-      b.setIconSize(QSize(16, 16))
-      b.setCursor(Qt.CursorShape.PointingHandCursor)
     lay.addWidget(self.size_label)
-    lay.addWidget(copy)
-    lay.addWidget(save)
-    lay.addWidget(cancel)
-    copy.clicked.connect(lambda: self._confirm(ACTION_COPY))
-    save.clicked.connect(lambda: self._confirm(ACTION_SAVE))
-    cancel.clicked.connect(self.cancel)
+    self._buttons: list[QPushButton] = []
+    self._actions: list[str] = []
+    self.cancel_btn = QPushButton("取消")
+    self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    self.cancel_btn.clicked.connect(self.cancel)
+    lay.addWidget(self.cancel_btn)
     self.hide()
 
+  def _set_actions(self, actions: list[tuple[str, str, str | None]]):
+    lay = self.bar.layout()
+    for b in self._buttons:
+      lay.removeWidget(b)
+      b.deleteLater()
+    self._buttons = []
+    self._actions = [a for a, _t, _i in actions]
+    for i, (action, text, icon_name) in enumerate(actions):
+      b = QPushButton(icons.icon(icon_name) if icon_name else QIcon(), text)
+      b.setIconSize(QSize(16, 16))
+      b.setCursor(Qt.CursorShape.PointingHandCursor)
+      b.clicked.connect(lambda _=False, a=action: self._confirm(a))
+      lay.insertWidget(1 + i, b)
+      self._buttons.append(b)
+
   # ---- 開啟 / 關閉 ----
-  def start(self):
+  def start(self, actions: list[tuple[str, str, str | None]] | None = None,
+            frame: QRect | None = None):
+    """actions：(代號, 按鈕文字, 圖示)，第一個為預設動作（Enter / 雙擊）。"""
+    self._set_actions(actions or SNAPSHOT_ACTIONS)
     vp = self.parentWidget().rect()
     self.setGeometry(vp)
     w, h = int(vp.width() * 0.5), int(vp.height() * 0.5)
-    self.frame = QRect((vp.width() - w) // 2, (vp.height() - h) // 2, w, h)
+    default = QRect((vp.width() - w) // 2, (vp.height() - h) // 2, w, h)
+    fitted = frame.intersected(vp) if frame is not None else QRect()
+    self.frame = fitted if fitted.width() >= MIN_SIZE and fitted.height() >= MIN_SIZE else default
     self.show()
     self.raise_()
     self.setFocus()
@@ -185,15 +203,23 @@ class SnapshotOverlay(QWidget):
 
   def mouseDoubleClickEvent(self, e):
     if self.frame.contains(e.position().toPoint()):
-      self._confirm(ACTION_COPY)
+      self._confirm(self._actions[0])
 
   def wheelEvent(self, e):
     e.ignore()  # 讓圖面照常縮放；框線維持在螢幕上的位置
+
+  def event(self, e):
+    # 主視窗把 Enter 設為「編輯內容」快捷鍵；框線開著時要先攔下，Enter 才會是確定
+    if e.type() == QEvent.Type.ShortcutOverride and e.key() in (
+        Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape):
+      e.accept()
+      return True
+    return super().event(e)
 
   def keyPressEvent(self, e):
     if e.key() == Qt.Key.Key_Escape:
       self.cancel()
     elif e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-      self._confirm(ACTION_COPY)
+      self._confirm(self._actions[0])
     else:
       super().keyPressEvent(e)

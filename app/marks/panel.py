@@ -76,7 +76,7 @@ class MarksPanel(QWidget):
 
   def _visible_marks(self) -> list[Mark]:
     f = self.filter.currentData()
-    marks = self.ctl.marks()
+    marks = self.ctl.review_marks()
     if f != _FILTER_ALL:
       marks = [m for m in marks if m.status == f]
     if self.only_page.isChecked():
@@ -100,7 +100,7 @@ class MarksPanel(QWidget):
         self.table.setItem(row, col, it)
       if m.id in selected:
         self.table.selectRow(row)
-    s = summary(self.ctl.marks())
+    s = summary(self.ctl.review_marks())
     self.summary.setText("　".join(f"{k}：{v}" for k, v in s.items()))
     self._syncing = False
 

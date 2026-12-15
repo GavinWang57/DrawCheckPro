@@ -1,13 +1,13 @@
 """標記的 QGraphicsItem。座標為顯示座標（已旋轉）；與 Mark.rect（未旋轉）之間由 view 換算。"""
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QPainterPath, QPen, QTransform
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QPainterPath, QPen, QTransform
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsSimpleTextItem
 
 from app.marks import text_layout
-from app.marks.model import (KIND_ELLIPSE, KIND_STAMP, KIND_TEXT, STATUS_COLORS, STATUS_NG,
-                             STATUS_NONE, STATUS_OK, STATUS_PENDING, Mark, text_style)
+from app.marks.model import (BALLOON_COLOR, BALLOON_TEXT_FILL, KIND_ELLIPSE, KIND_STAMP, KIND_TEXT, STATUS_COLORS,
+                             STATUS_NG, STATUS_NONE, STATUS_OK, STATUS_PENDING, Mark, text_style)
 
 SELECT_COLOR = QColor("#2f7df6")
 HANDLE_PX = 9  # 縮放把手的螢幕像素大小
@@ -202,3 +202,103 @@ class MarkItem(QGraphicsItem):
     painter.setPen(pen)
     painter.setBrush(QColor("white"))
     painter.drawRect(QRectF(c.x() - d, c.y() - d, d, d))
+
+
+class BalloonItem(MarkItem):
+  """檢驗球標：圓圈內是球號，引線指向尺寸。拖曳圓圈時引線端點不動；端點可另外拖曳。"""
+
+  def __init__(self, mark: Mark, display_rect: QRectF, anchor: QPointF | None):
+    super().__init__(mark, display_rect)
+    self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, True)
+    self.setZValue(11)
+    self.set_anchor(anchor)
+
+  def set_anchor(self, anchor: QPointF | None):
+    """anchor：引線端點（顯示座標）。"""
+    self.prepareGeometryChange()
+    self._anchor = QPointF(anchor) if anchor is not None else None
+    self.update()
+
+  def anchor(self) -> QPointF | None:
+    a = getattr(self, "_anchor", None)
+    return QPointF(a) if a is not None else None
+
+  def sync(self, mark: Mark, display_rect: QRectF):
+    super().sync(mark, display_rect)
+    self._label.setVisible(False)
+    self.setToolTip(self._balloon_tooltip())
+
+  def _balloon_tooltip(self) -> str:
+    from app.inspection.tolerance import TYPE_LABELS, display_spec, fmt_num, limits
+    d = self._mark.insp
+    lines = [f"球號 {d.get('seq', '')}（{TYPE_LABELS.get(d.get('type'), '')}）",
+             display_spec(d) or "（沒有規格，請在「檢驗項目」輸入）"]
+    hi, lo = limits(d)
+    if hi is not None or lo is not None:
+      lines.append(f"上限 {fmt_num(hi) or '—'}　下限 {fmt_num(lo) or '—'}")
+    lines.extend(d.get("warnings") or [])
+    return "\n".join(lines)
+
+  def resizable(self) -> bool:
+    return True
+
+  def _local_anchor(self) -> QPointF | None:
+    a = getattr(self, "_anchor", None)
+    return None if a is None else a - self.pos()
+
+  def boundingRect(self) -> QRectF:
+    pad = self._size.width() * 0.12 + 1
+    r = self._size.adjusted(-pad, -pad, pad, pad)
+    a = self._local_anchor()
+    if a is not None:
+      d = self._size.width() * 0.2 + 1
+      r = r.united(QRectF(a.x() - d, a.y() - d, 2 * d, 2 * d))
+    return r
+
+  def shape(self) -> QPainterPath:
+    p = QPainterPath()
+    p.addEllipse(self._size)
+    return p
+
+  def itemChange(self, change, value):
+    if change == QGraphicsItem.GraphicsItemChange.ItemPositionChange:
+      self.prepareGeometryChange()
+    return super().itemChange(change, value)
+
+  def paint(self, painter, option, widget=None):
+    painter.setRenderHint(painter.RenderHint.Antialiasing, True)
+    r = self._size
+    rad = r.width() / 2
+    c = r.center()
+    color = QColor(BALLOON_COLOR)
+    a = self._local_anchor()
+    if a is not None:
+      line = QLineF(c, a)
+      if line.length() > rad:
+        start = line.pointAt(rad / line.length())
+        painter.setPen(QPen(color, max(rad * 0.1, 0.3)))
+        painter.drawLine(start, a)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        dot = max(rad * 0.12, 0.5)
+        painter.drawEllipse(a, dot, dot)
+    painter.setPen(QPen(color, max(rad * 0.12, 0.3)))
+    painter.setBrush(QColor("white"))
+    painter.drawEllipse(r.adjusted(rad * 0.06, rad * 0.06, -rad * 0.06, -rad * 0.06))
+    text = str(self._mark.insp.get("seq", ""))
+    f = QFont()
+    f.setBold(True)
+    f.setPointSizeF(max(rad, 0.5))
+    width = QFontMetricsF(f).horizontalAdvance(text)
+    if width > rad * BALLOON_TEXT_FILL:
+      f.setPointSizeF(max(rad * rad * BALLOON_TEXT_FILL / width, 0.5))
+    painter.setFont(f)
+    painter.setPen(color)
+    painter.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
+    if self.isSelected():
+      pen = QPen(SELECT_COLOR, 1.5, Qt.PenStyle.DashLine)
+      pen.setCosmetic(True)
+      painter.setPen(pen)
+      painter.setBrush(Qt.BrushStyle.NoBrush)
+      painter.drawEllipse(r.adjusted(-rad * 0.08, -rad * 0.08, rad * 0.08, rad * 0.08))
+      self._paint_handle(painter)

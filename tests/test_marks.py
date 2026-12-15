@@ -7,7 +7,7 @@ from openpyxl import load_workbook
 from app.document import file_sha256
 from app.marks.controller import MarkController
 from app.marks.export import export_csv, export_xlsx
-from app.marks.model import KIND_RECT, KIND_STAMP, STATUS_NG, STATUS_OK, Mark
+from app.marks.model import KIND_BALLOON, KIND_RECT, KIND_STAMP, STATUS_NG, STATUS_OK, Mark
 from app.marks.store import SidecarError, load_marks, save_marks, sidecar_path
 
 
@@ -85,3 +85,61 @@ def test_from_dict_tolerates_unknown_fields():
   d = sample_marks()[0].to_dict() | {"future_field": 1, "status": "weird"}
   m = Mark.from_dict(json.loads(json.dumps(d)))
   assert m.status == "pending"
+
+
+def test_balloon_and_inspection_roundtrip(drawing_pdf):
+  insp = {"seq": 3, "raw": "30 ±0.1", "nominal": "30", "upper": "0.1", "lower": "-0.1",
+          "anchor": [12.5, 40.0], "tool": "游標卡尺"}
+  marks = [Mark(page=0, kind=KIND_BALLOON, rect=[10, 10, 20, 20], insp=insp, no=1)]
+  inspection = {"header": {"dwg_no": "D-1"}, "figure_rect": {"0": [0, 0, 100, 80]}}
+  save_marks(drawing_pdf, "h", marks, inspection)
+  res = load_marks(drawing_pdf, "h")
+  assert res.marks[0].insp == insp and res.inspection == inspection
+  assert "球號 3" in res.marks[0].summary()
+
+
+def test_old_sidecar_without_inspection(drawing_pdf):
+  data = {"schema_version": 1, "pdf_file": "A001.pdf", "pdf_sha256": "h",
+          "marks": [{"page": 0, "kind": "rect", "rect": [1, 2, 3, 4], "no": 1}]}
+  sidecar_path(drawing_pdf).write_text(json.dumps(data), encoding="utf-8")
+  res = load_marks(drawing_pdf, "h")
+  assert res.marks[0].insp == {} and res.inspection == {}
+
+
+def test_controller_balloon_numbering():
+  ctl = MarkController()
+  a = Mark(page=0, kind=KIND_BALLOON, rect=[0, 0, 1, 1], insp={"seq": 2})
+  b = Mark(page=0, kind=KIND_BALLOON, rect=[0, 0, 1, 1], insp={})
+  r = Mark(page=0, kind=KIND_RECT, rect=[0, 0, 1, 1])
+  ctl.load([a, b, r])
+  assert [m.insp["seq"] for m in ctl.balloons()] == [2, 3]
+  assert ctl.next_balloon_seq() == 4 and ctl.review_marks() == [r]
+  ctl.renumber_balloons([b.id, a.id])
+  assert (b.insp["seq"], a.insp["seq"]) == (1, 2)
+  ctl.undo_stack.undo()
+  assert (b.insp["seq"], a.insp["seq"]) == (3, 2)
+
+
+def test_free_text_balloon_numbers():
+  from app.marks.model import parse_seq, seq_key, seq_number
+  assert parse_seq(" 12 ") == 12 and parse_seq("3A") == "3A" and parse_seq("") == ""
+  assert seq_number("12-1") == 12 and seq_number("A") == 0
+  assert sorted([10, "3A", 2, "B", 3], key=seq_key) == [2, 3, "3A", 10, "B"]
+  ctl = MarkController()
+  a = Mark(page=0, kind=KIND_BALLOON, rect=[0, 0, 1, 1], insp={"seq": "3A"})
+  b = Mark(page=0, kind=KIND_BALLOON, rect=[0, 0, 1, 1], insp={"seq": 2})
+  ctl.load([a, b])
+  assert [m.insp["seq"] for m in ctl.balloons()] == [2, "3A"] and ctl.next_balloon_seq() == 4
+
+
+def test_long_balloon_number_fits_in_pdf(tmp_path):
+  import pymupdf as fitz
+  from app.marks.pdf_export import draw_marks
+  doc = fitz.open()
+  page = doc.new_page(width=200, height=200)
+  m = Mark(page=0, kind=KIND_BALLOON, rect=[50, 50, 70, 70], insp={"seq": "12-1A", "anchor": [10, 10]})
+  draw_marks(page, [m])
+  words = page.get_text("words")
+  assert [w[4] for w in words] == ["12-1A"]
+  x0, _y0, x1, _y1 = words[0][:4]
+  assert 50 < x0 and x1 < 70

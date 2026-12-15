@@ -16,10 +16,14 @@ from PySide6.QtWidgets import (QFileDialog, QFrame, QListWidget, QListWidgetItem
 from app.document import DrawingDocument, ViewSettings
 from app.enhance.vector_enhance import VectorParams
 from app.enhance_panel import EnhancePanel
+from app.inspection.actions import InspectionActionsMixin
+from app.inspection.balloon_dialog import BalloonEditDialog
+from app.inspection.panel import InspectionPanel
 from app.marks.controller import MarkController
 from app.marks.export import export_csv, export_xlsx
 from app.marks.manager import MarkManagerDialog
-from app.marks.model import STATUS_NG, STATUS_NONE, STATUS_OK, STATUS_PENDING, default_marker
+from app.marks.model import (KIND_BALLOON, STATUS_NG, STATUS_NONE, STATUS_OK, STATUS_PENDING,
+                             default_marker)
 from app.marks.panel import MarkEditDialog, MarksPanel
 from app.marks.store import SidecarError, load_marks, save_marks, sidecar_path
 from app.output_actions import OutputActionsMixin
@@ -106,12 +110,13 @@ def _panel(*widgets, stretch_first=False) -> QFrame:
   return f
 
 
-class MainWindow(OutputActionsMixin, QMainWindow):
+class MainWindow(InspectionActionsMixin, OutputActionsMixin, QMainWindow):
   def __init__(self):
     super().__init__()
     self.qs = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
                         SETTINGS_ORG, SETTINGS_ORG)
     self.doc: DrawingDocument | None = None
+    self.inspection: dict = {}  # 標記檔的檢驗表設定：表頭、圖示範圍、上次輸出選項
     self.ctl = MarkController(self)
     self.view = pv.PageView(self.ctl)
     self.view.checker = str(self.qs.value("checker", "")) or default_marker()
@@ -120,6 +125,10 @@ class MainWindow(OutputActionsMixin, QMainWindow):
       self.view.stamp_size_pt = float(self.qs.value("stamp_size_pt", 0) or 0)
     except (TypeError, ValueError):
       self.view.stamp_size_pt = 0.0
+    try:
+      self.view.balloon_size_pt = float(self.qs.value("balloon_size_pt", 0) or 0)
+    except (TypeError, ValueError):
+      self.view.balloon_size_pt = 0.0
     self.setAcceptDrops(True)
     self.setWindowIcon(QIcon(str(resource_path("app_icon.png"))))
 
@@ -198,6 +207,8 @@ class MainWindow(OutputActionsMixin, QMainWindow):
       (pv.TOOL_RECT, "框選", "rect", "R", "拖曳框住尺寸，建立後按 1/2/3 設定狀態"),
       (pv.TOOL_ELLIPSE, "圈選", "ellipse", "E", "拖曳圈住尺寸，建立後按 1/2/3 設定狀態"),
       (pv.TOOL_TEXT, "文字", "text", "T", "點一下放置文字框，可設定格式與連結"),
+      (pv.TOOL_BALLOON, "球標", "balloon", "B",
+       "框選或點選尺寸：自動擷取尺寸與公差，放置編號球標"),
       (pv.TOOL_SNAP, "截圖", "snapshot", "S",
        "先出現框線，可移動 / 調整大小 / 重新框選，再選擇複製到剪貼簿或另存 PNG"),
     ):
@@ -228,6 +239,19 @@ class MainWindow(OutputActionsMixin, QMainWindow):
     self.a_manage = A("標記管理", "list", self.open_mark_manager, "Ctrl+M",
                       tip="篩選、選取、刪除標記，或只輸出選取標記的 PDF")
     self.mark_manager: MarkManagerDialog | None = None
+
+    self.a_insp_panel = A("檢驗項目", "list", self.show_inspection_panel,
+                          tip="顯示檢驗項目清單，可修改尺寸、公差、量具")
+    self.a_renumber = A("重新編號", "renumber", self.renumber_balloons,
+                        tip="依頁次，由上而下、由左而右重新編排球號")
+    self.a_figure = A("圖示範圍", "figure", self.pick_figure_range,
+                      tip="框選本頁要放進檢驗表的圖面範圍（預設自動框住所有球標）")
+    self.a_insp_export = A("輸出檢驗表", "inspection", self.export_inspection, "Ctrl+Shift+I",
+                           tip="依球標產生檢驗表，輸出 xlsx / PDF")
+    self.a_mapping = A("範本對應", "mapping", lambda: self.edit_template_mapping(),
+                       tip="設定自訂 Excel 範本的表頭、明細列與圖示位置")
+    self.a_reextract = A("重新擷取文字", None, self._reextract_selected,
+                         tip="依球標當初框選的範圍重新擷取尺寸與公差")
 
     self.a_settings = A("設定", "settings", self.open_settings, "Ctrl+,")
     self.a_help = A("說明", "help", self.open_help, "F1")
@@ -267,6 +291,14 @@ class MainWindow(OutputActionsMixin, QMainWindow):
     g.add(self.a_redo)
     g.add_separator()
     g.add(self.a_manage)
+    g = ribbon.page("檢驗")
+    g.add(self.tool_actions[pv.TOOL_BALLOON])
+    g.add(self.a_insp_panel)
+    g.add(self.a_renumber)
+    g.add(self.a_figure)
+    g.add_separator()
+    g.add(self.a_insp_export)
+    g.add(self.a_mapping)
     g = ribbon.page("設定")
     g.add(self.a_settings)
     g.add(self.a_help)
@@ -297,18 +329,21 @@ class MainWindow(OutputActionsMixin, QMainWindow):
     self.info_panel = InfoPanel()
     self.marks_panel = MarksPanel(self.ctl)
     self.search_panel = SearchPanel()
+    self.inspection_panel = InspectionPanel(self.ctl, self.view.parse_spec)
     self.right_tabs = QTabWidget()
     self.right_tabs.setIconSize(QSize(15, 15))
     self.right_tabs.setUsesScrollButtons(False)
     self.right_tabs.setElideMode(Qt.TextElideMode.ElideRight)
     self.right_tabs.addTab(self.info_panel, icons.icon("info", "#ffffff"), "屬性資訊")
     self.right_tabs.addTab(self.marks_panel, icons.icon("list", "#ffffff"), "核對標記")
+    self.right_tabs.addTab(self.inspection_panel, icons.icon("inspection", "#ffffff"), "檢驗項目")
     self.right_tabs.addTab(self.search_panel, icons.icon("search", "#ffffff"), "搜尋")
     right_collapse = collapse_button("right")
     self.right_tabs.setCornerWidget(right_collapse, Qt.Corner.TopRightCorner)
     self.right_side = CollapsibleSide("right", _panel(self.right_tabs, stretch_first=True))
     for icon_name, tip, page in (("info", "屬性資訊", self.info_panel),
                                  ("list", "核對標記", self.marks_panel),
+                                 ("inspection", "檢驗項目", self.inspection_panel),
                                  ("search", "搜尋", self.search_panel)):
       self.right_side.add_section(icon_name, tip,
                                   lambda p=page: self.right_tabs.setCurrentWidget(p))
@@ -367,6 +402,15 @@ class MainWindow(OutputActionsMixin, QMainWindow):
     v.snapshotCancelled.connect(self.end_snapshot_tool)
     v.linkActivated.connect(self.open_mark_link)
     v.stampSizeChanged.connect(lambda size: self.qs.setValue("stamp_size_pt", size))
+    v.balloonSizeChanged.connect(lambda size: self.qs.setValue("balloon_size_pt", size))
+    v.balloonCreated.connect(self.on_balloon_created)
+    v.balloonNeedsInput.connect(
+      lambda mid: QTimer.singleShot(0, lambda: self.ask_balloon_text(mid)))
+    v.selectionChangedIds.connect(self.inspection_panel.select_ids)
+    ip = self.inspection_panel
+    ip.markActivated.connect(v.focus_mark)
+    ip.renumberRequested.connect(self.renumber_balloons)
+    ip.exportRequested.connect(self.export_inspection)
     self.marks_panel.markActivated.connect(v.focus_mark)
     self.marks_panel.editRequested.connect(self.edit_mark)
     self.marks_panel.manageRequested.connect(self.open_mark_manager)
@@ -401,10 +445,11 @@ class MainWindow(OutputActionsMixin, QMainWindow):
       QMessageBox.critical(self, APP_NAME, f"無法開啟檔案：\n{path}\n\n{ex}")
       self._remove_recent(path)
       return
-    marks = self._load_sidecar(doc)
-    if marks is None:
+    loaded = self._load_sidecar(doc)
+    if loaded is None:
       doc.close()
       return
+    marks, self.inspection = loaded
     if self.doc:
       self.doc.close()
     self.doc = doc
@@ -422,16 +467,16 @@ class MainWindow(OutputActionsMixin, QMainWindow):
     self.msg(f"已開啟 {doc.path.name}，載入 {len(marks)} 個標記", 5000)
 
   def _load_sidecar(self, doc: DrawingDocument):
-    """回傳標記清單；使用者取消時回傳 None。"""
+    """回傳 (標記清單, 檢驗表設定)；使用者取消時回傳 None。"""
     side = sidecar_path(doc.path)
     try:
       res = load_marks(doc.path, doc.sha256)
     except SidecarError as ex:
       bak = _backup(side, "corrupt")
       QMessageBox.warning(self, APP_NAME, f"{ex}\n\n原檔已備份為：\n{bak.name}\n將以空白標記開始。")
-      return []
+      return [], {}
     if not res.hash_mismatch:
-      return res.marks
+      return res.marks, res.inspection
     box = QMessageBox(self)
     box.setIcon(QMessageBox.Icon.Warning)
     box.setWindowTitle("圖面可能已改版")
@@ -442,18 +487,18 @@ class MainWindow(OutputActionsMixin, QMainWindow):
     box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
     box.exec()
     if box.clickedButton() is keep:
-      return res.marks
+      return res.marks, res.inspection
     if box.clickedButton() is fresh:
       bak = _backup(side, "old")
       self.msg(f"舊標記已備份為 {bak.name}", 8000)
-      return []
+      return [], {}
     return None
 
   def save_marks(self) -> bool:
     if not self.doc:
       return True
     try:
-      path = save_marks(self.doc.path, self.doc.sha256, self.ctl.marks())
+      path = save_marks(self.doc.path, self.doc.sha256, self.ctl.marks(), self.inspection)
     except OSError as ex:
       QMessageBox.critical(self, APP_NAME, f"標記儲存失敗：\n{ex}")
       return False
@@ -464,7 +509,7 @@ class MainWindow(OutputActionsMixin, QMainWindow):
   def _autosave(self):
     if self.doc and self.ctl.dirty:
       try:
-        save_marks(self.doc.path, self.doc.sha256, self.ctl.marks())
+        save_marks(self.doc.path, self.doc.sha256, self.ctl.marks(), self.inspection)
         self.ctl.set_dirty(False)
         self.msg("已自動儲存標記", 3000)
       except OSError as ex:
@@ -482,9 +527,9 @@ class MainWindow(OutputActionsMixin, QMainWindow):
     try:
       if as_csv:
         path = path if path.lower().endswith(".csv") else path + ".csv"
-        export_csv(path, self.ctl.marks())
+        export_csv(path, self.ctl.review_marks())
       else:
-        export_xlsx(path, self.ctl.marks(), self.doc.path.name)
+        export_xlsx(path, self.ctl.review_marks(), self.doc.path.name)
     except OSError as ex:
       QMessageBox.critical(self, APP_NAME, f"匯出失敗（檔案是否正在 Excel 中開啟？）：\n{ex}")
       return
@@ -541,6 +586,15 @@ class MainWindow(OutputActionsMixin, QMainWindow):
     if self.is_text_mark(mid):
       self.edit_text_mark(mid)
       return
+    if m.kind == KIND_BALLOON:
+      self.show_inspection_panel()
+      self.inspection_panel.select_ids([mid])
+      used = {str(b.insp.get("seq", "")) for b in self.ctl.balloons() if b.id != mid}
+      dlg = BalloonEditDialog(m, used, self)
+      theme.dark_title_bar(dlg)
+      if dlg.exec():
+        self.ctl.update_marks([mid], "修改球號", insp={**m.insp, "seq": dlg.value()})
+      return
     dlg = MarkEditDialog(m, self)
     theme.dark_title_bar(dlg)
     if dlg.exec():
@@ -572,6 +626,9 @@ class MainWindow(OutputActionsMixin, QMainWindow):
     one = self.ctl.get(ids[0]) if len(ids) == 1 else None
     if one and one.link:
       m.addAction(self.a_open_link)
+    if any((mk := self.ctl.get(i)) and mk.kind == KIND_BALLOON and mk.insp.get("src")
+           for i in ids):
+      m.addAction(self.a_reextract)
     m.addAction(self.a_delete)
 
   def _mark_menu(self, ids: list, pos):
@@ -592,6 +649,10 @@ class MainWindow(OutputActionsMixin, QMainWindow):
       self._add_mark_actions(m, ids)
     m.exec(pos)
     self.a_edit.setEnabled(True)
+
+  def _reextract_selected(self):
+    for mid in self.view.selected_ids():
+      self.reextract_balloon(mid)
 
   def select_tool(self, tool: str):
     self.tool_actions[tool].setChecked(True)
@@ -689,7 +750,8 @@ class MainWindow(OutputActionsMixin, QMainWindow):
   # ---- 事件 ----
   def _update_doc_actions(self):
     on = self.doc is not None
-    for a in (self.a_save, self.a_export, self.a_export_pdf, self.a_save_page, self.a_print):
+    for a in (self.a_save, self.a_export, self.a_export_pdf, self.a_save_page, self.a_print,
+              self.a_insp_export, self.a_renumber, self.a_figure):
       a.setEnabled(on)
 
   def keyPressEvent(self, e):

@@ -105,6 +105,14 @@ _PATHS: dict[str, str] = {
   "delete": '<path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13M10 11v5.5M14 11v5.5"/>',
   "collapse_left": '<path d="m11 17-5-5 5-5M18 17l-5-5 5-5"/>',
   "collapse_right": '<path d="m13 17 5-5-5-5M6 17l5-5-5-5"/>',
+  "balloon": '<circle cx="15" cy="9" r="5.5"/><path d="M11 13 4 20"/><path d="M14 7.2l1.3-1v5.6"/>',
+  "inspection": '<rect x="5" y="4" width="14" height="17" rx="1.5"/><path d="M9 4V2.8h6V4"/>'
+                '<path d="M8.5 10h7M8.5 14h7M8.5 18h4"/>',
+  "renumber": '<path d="M4 6h3v6M4 12h6M14 7h6M14 12h6M14 17h6"/><path d="M4 16.5a1.8 1.8 0 1 1 3 1.4'
+              'L4 20.5h3.5"/>',
+  "figure": '<rect x="3.5" y="5" width="17" height="14" rx="1.5"/><circle cx="15.5" cy="9.5" r="1.8"/>'
+            '<path d="m4 17 5-5 4 4 2-2 5 5"/>',
+  "mapping": '<rect x="3.5" y="4" width="17" height="16" rx="1.5"/><path d="M3.5 9h17M3.5 14h17M10 4v16"/>',
 }
 
 ICON_COLORS = {
@@ -114,6 +122,7 @@ ICON_COLORS = {
   "star": YELLOW, "info": BLUE, "list": BLUE, "thumbs": BLUE, "enhance": BLUE,
   "text": ORANGE, "save_page": GREEN, "snapshot": "#26d4c4", "link": BLUE, "delete": RED,
   "status_none": "#8c9eff",
+  "balloon": "#ff5252", "inspection": GREEN, "renumber": BLUE, "figure": "#26d4c4", "mapping": GREEN,
 }
 
 

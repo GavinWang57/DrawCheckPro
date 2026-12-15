@@ -10,6 +10,7 @@ import pymupdf as fitz
 
 from app.enhance import raster_enhance as rx
 from app.enhance.vector_enhance import VectorParams, enhance_forms, enhance_page
+from app.inspection.extract import document_general_class
 
 MODE_VECTOR = "vector"
 MODE_RASTER = "raster"
@@ -51,6 +52,13 @@ class DrawingDocument:
     self._enh_pages: set[int] = set()
     self._failed_pages: set[int] = set()
     self._dlists: dict[tuple[str, int], fitz.DisplayList] = {}
+    self._general_class: str | None = None
+
+  def general_class(self) -> str:
+    """圖面上註明的 ISO 2768 一般公差等級；沒有註明時用 m（中級）。"""
+    if self._general_class is None:
+      self._general_class = document_general_class(self.base) or "m"
+    return self._general_class
 
   @property
   def page_count(self) -> int:

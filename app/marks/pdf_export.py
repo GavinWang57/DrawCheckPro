@@ -9,10 +9,10 @@ import numpy as np
 import pymupdf as fitz
 
 from app.document import DrawingDocument
-from app.marks.model import (KIND_ELLIPSE, KIND_LABELS, KIND_STAMP, KIND_TEXT, STATUS_COLORS,
-                             STATUS_PENDING,
-                             STATUS_LABELS, STATUS_NG, STATUS_NONE, STATUS_OK, Mark, parse_color,
-                             text_style)
+from app.marks.model import (BALLOON_COLOR, BALLOON_TEXT_FILL, KIND_BALLOON, KIND_ELLIPSE,
+                             KIND_LABELS, KIND_STAMP, KIND_TEXT, Mark, STATUS_COLORS,
+                             STATUS_LABELS, STATUS_NG, STATUS_NONE, STATUS_OK, STATUS_PENDING,
+                             parse_color, text_style)
 from app.marks.symbols import SYMBOL_FONT_FILE
 
 FALLBACK_FONT = "china-t"  # PyMuPDF 內建；缺少 Ø 等符號，英數為全形寬度，只在找不到系統字型時使用
@@ -237,9 +237,55 @@ def _draw_label(page: fitz.Page, r: fitz.Rect, m: Mark):
                    rotate=page.rotation, overlay=True)
 
 
+def draw_balloon(page: fitz.Page, m: Mark):
+  """球標：白底圓圈＋球號，引線從圓周指向尺寸。先在顯示方向計算，再換回未旋轉座標。"""
+  col = _hex_rgb(BALLOON_COLOR)
+  rot, derot = page.rotation_matrix, page.derotation_matrix
+  disp = (fitz.Rect(m.rect) * rot).normalize()
+  c = fitz.Point((disp.x0 + disp.x1) / 2, (disp.y0 + disp.y1) / 2)
+  rad = disp.width / 2
+  shape = page.new_shape()
+  anchor = m.insp.get("anchor")
+  if anchor and len(anchor) == 2:
+    a = fitz.Point(anchor) * rot
+    v = a - c
+    dist = abs(v)
+    if dist > rad:
+      start = c + v * (rad / dist)
+      shape.draw_line(start * derot, a * derot)
+      shape.finish(color=col, width=max(rad * 0.1, 0.3))
+      shape.draw_circle(a * derot, max(rad * 0.12, 0.5))
+      shape.finish(color=col, fill=col, width=0)
+  shape.draw_circle(c * derot, rad * 0.94)
+  shape.finish(color=col, fill=(1, 1, 1), width=max(rad * 0.12, 0.3))
+  shape.commit()
+  text = str(m.insp.get("seq", ""))
+  if not text:
+    return
+  size = rad * 1.15
+  if text.isascii():
+    _font_cache.setdefault("hebo", fitz.Font("hebo"))
+    runs = [(text, ("hebo", None, _font_cache["hebo"]))]
+  else:
+    runs = text_runs(text, True)  # 中文球號改用系統字型
+  width = _runs_length(runs, size)
+  if width > rad * BALLOON_TEXT_FILL:
+    size *= rad * BALLOON_TEXT_FILL / width
+    width = _runs_length(runs, size)
+  x = c.x - width / 2
+  for run, (fontname, fontfile, font) in runs:
+    page.insert_text(fitz.Point(x, c.y + size * 0.36) * derot, run, fontsize=size,
+                     fontname=fontname, fontfile=fontfile, color=col, rotate=page.rotation,
+                     overlay=True)
+    x += font.text_length(run, size)
+
+
 def draw_marks(page: fitz.Page, marks: list[Mark]):
   for m in sorted(marks, key=lambda m: m.no):
     r = fitz.Rect(m.rect)
+    if m.kind == KIND_BALLOON:
+      draw_balloon(page, m)
+      continue
     if m.kind == KIND_STAMP:
       _draw_stamp(page, r, m.status)
     elif m.kind == KIND_TEXT:

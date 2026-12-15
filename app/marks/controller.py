@@ -6,7 +6,7 @@ import copy
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QUndoCommand, QUndoStack
 
-from app.marks.model import EDITABLE_FIELDS, Mark, now_iso
+from app.marks.model import EDITABLE_FIELDS, KIND_BALLOON, Mark, now_iso, seq_key, seq_number
 
 
 class MarkController(QObject):
@@ -32,6 +32,30 @@ class MarkController(QObject):
   def marks_on_page(self, page: int) -> list[Mark]:
     return [m for m in self._marks.values() if m.page == page]
 
+  def review_marks(self) -> list[Mark]:
+    """核對標記（不含檢驗球標）。"""
+    return [m for m in self._marks.values() if m.kind != KIND_BALLOON]
+
+  def balloons(self) -> list[Mark]:
+    """檢驗球標，依球號排序。"""
+    return sorted((m for m in self._marks.values() if m.kind == KIND_BALLOON),
+                  key=lambda m: (seq_key(m.insp.get("seq")), m.page, m.no))
+
+  def next_balloon_seq(self) -> int:
+    return max((seq_number(m.insp.get("seq")) for m in self._marks.values()
+                if m.kind == KIND_BALLOON), default=0) + 1
+
+  def renumber_balloons(self, ordered_ids: list[str]):
+    """依給定順序把球號改成 1、2、3…（一次復原）。"""
+    changes = [(mid, i) for i, mid in enumerate(ordered_ids, 1)
+               if mid in self._marks and self._marks[mid].insp.get("seq") != i]
+    if not changes:
+      return
+    self.undo_stack.beginMacro("重新編號球標")
+    for mid, seq in changes:
+      self.update_marks([mid], insp={**self._marks[mid].insp, "seq": seq})
+    self.undo_stack.endMacro()
+
   @property
   def dirty(self) -> bool:
     return self._dirty
@@ -52,6 +76,9 @@ class MarkController(QObject):
     for m in self._marks.values():
       if m.no == 0:
         m.no = self._next_no()
+    for m in sorted(self.balloons(), key=lambda m: m.no):
+      if str(m.insp.get("seq", "")).strip() in ("", "0"):
+        m.insp["seq"] = self.next_balloon_seq()
     self.set_dirty(False)
     self.reset.emit()
 

@@ -4,17 +4,31 @@ from __future__ import annotations
 import pymupdf as fitz
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen
-from PySide6.QtWidgets import QGraphicsRectItem, QGraphicsScene, QGraphicsView
+from PySide6.QtWidgets import QApplication, QGraphicsRectItem, QGraphicsScene, QGraphicsView
 
 from app.document import DrawingDocument
 from app.marks.controller import MarkController
 from app.marks import text_layout
-from app.marks.items import HANDLE_PX, MarkItem
-from app.marks.model import (KIND_ELLIPSE, KIND_RECT, KIND_STAMP, KIND_TEXT, STATUS_NG, STATUS_OK,
-                             STATUS_NONE, STATUS_PENDING, Mark)
+from app.inspection import tolerance
+from app.inspection.source import (KEEP_ON_REPARSE, SOURCE_MANUAL, SOURCE_NONE, SourceText,
+                                   find_text)
+from app.marks.items import HANDLE_PX, BalloonItem, MarkItem
+from app.marks.model import (KIND_BALLOON, KIND_ELLIPSE, KIND_RECT, KIND_STAMP, KIND_TEXT,
+                             STATUS_NG, STATUS_NONE, STATUS_OK, STATUS_PENDING, Mark)
 from app.ui import theme
 from app.viewer.mark_toolbar import MarkHoverToolbar
 from app.viewer.snapshot_overlay import SnapshotOverlay
+
+ACTION_FIGURE = "figure"
+
+
+class _WaitCursor:
+  """OCR 需要零點幾秒到一兩秒，期間顯示等待游標。"""
+  def __enter__(self):
+    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+
+  def __exit__(self, *exc):
+    QApplication.restoreOverrideCursor()
 from app.viewer.tile_renderer import PageItem, TileCache
 
 TOOL_SELECT = "select"
@@ -26,7 +40,8 @@ TOOL_RECT = "rect"
 TOOL_ELLIPSE = "ellipse"
 TOOL_TEXT = "text"
 TOOL_SNAP = "snapshot"
-REVIEW_TOOLS = (TOOL_OK, TOOL_NG, TOOL_PENDING, TOOL_RECT, TOOL_ELLIPSE, TOOL_TEXT)
+TOOL_BALLOON = "balloon"
+REVIEW_TOOLS = (TOOL_OK, TOOL_NG, TOOL_PENDING, TOOL_RECT, TOOL_ELLIPSE, TOOL_TEXT, TOOL_BALLOON)
 SNAP_MAX_PX = 8000
 DUPLICATE_OFFSET_PX = 14
 _STAMP_TOOLS = {TOOL_OK: STATUS_OK, TOOL_NG: STATUS_NG, TOOL_PENDING: STATUS_PENDING}
@@ -34,6 +49,9 @@ _STAMP_TOOLS = {TOOL_OK: STATUS_OK, TOOL_NG: STATUS_NG, TOOL_PENDING: STATUS_PEN
 MIN_SCALE, MAX_SCALE = 0.05, 64.0
 STAMP_SCREEN_PX = 26
 STAMP_MIN_PX = 8
+BALLOON_SCREEN_PX = 24
+ANCHOR_HIT_PX = 7  # 游標距離引線端點幾個像素內可拖曳
+BALLOON_GAP = 0.9  # 球標中心離尺寸文字的距離（× 球標直徑）
 CHECKER_DEFAULT = ""
 PX_PER_PT_100 = 96 / 72
 HIT_FILL = QColor(255, 214, 0, 70)
@@ -53,6 +71,9 @@ class PageView(QGraphicsView):
   toolMenuRequested = Signal(list, QPoint)      # 審查工具中按右鍵：游標下的標記 id、螢幕座標
   escapePressed = Signal()                      # 非選取工具時按 Esc
   stampSizeChanged = Signal(float)              # 戳記大小（pt），供下次新增沿用
+  balloonSizeChanged = Signal(float)            # 球標直徑（pt），供下次新增沿用
+  balloonCreated = Signal(str)                  # 新球標的 mark id
+  balloonNeedsInput = Signal(str)               # PDF 文字與 OCR 都取不到，請使用者輸入規格
 
   def __init__(self, controller: MarkController, parent=None):
     super().__init__(parent)
@@ -72,8 +93,10 @@ class PageView(QGraphicsView):
     self._hit_items: list[QGraphicsRectItem] = []
     self._current_hit = -1
     self._resize_item: MarkItem | None = None
+    self._anchor_item: BalloonItem | None = None
     self._on_handle = False
     self.stamp_size_pt = 0.0  # 0 = 尚未有紀錄，依螢幕像素決定
+    self.balloon_size_pt = 0.0
     self.wheel_up_zooms_in = True
 
     self.setScene(QGraphicsScene(self))
@@ -256,10 +279,21 @@ class PageView(QGraphicsView):
     for m in self.ctl.marks_on_page(self.pno):
       self._on_added(m)
 
+  def balloon_anchor(self, m: Mark) -> QPointF | None:
+    a = m.insp.get("anchor")
+    if not a or len(a) != 2:
+      return None
+    p = fitz.Point(a) * self.doc.rotation_matrix(m.page)
+    return QPointF(p.x, p.y)
+
   def _on_added(self, m: Mark):
     if not self.doc or m.page != self.pno or m.id in self.items_by_id:
       return
-    item = MarkItem(m, self.mark_display_rect(m))
+    if m.kind == KIND_BALLOON:
+      item = BalloonItem(m, self.mark_display_rect(m), self.balloon_anchor(m))
+    else:
+      item = MarkItem(m, self.mark_display_rect(m))
+    item.setFlag(item.GraphicsItemFlag.ItemIsMovable, self.tool == TOOL_SELECT)
     self.scene().addItem(item)
     self.items_by_id[m.id] = item
 
@@ -274,6 +308,8 @@ class PageView(QGraphicsView):
     item = self.items_by_id.get(m.id)
     if item:
       item.sync(m, self.mark_display_rect(m))
+      if isinstance(item, BalloonItem):
+        item.set_anchor(self.balloon_anchor(m))
 
   def _on_selection(self):
     try:
@@ -326,6 +362,14 @@ class PageView(QGraphicsView):
     elif tool != TOOL_SNAP:
       self.snap_overlay.hide()
 
+  def start_region_pick(self, initial: QRectF | None = None):
+    """框選檢驗表圖示範圍（共用截圖框線）；確定後以 snapshotRequested(範圍, ACTION_FIGURE) 送出。"""
+    if not self.doc:
+      return
+    self.hover_bar.hide()
+    frame = self.mapFromScene(initial).boundingRect() if initial is not None else None
+    self.snap_overlay.start([(ACTION_FIGURE, "設為檢驗表圖示範圍", "check")], frame)
+
   def _on_page(self, p: QPointF) -> bool:
     return bool(self.page_item) and self.page_item.boundingRect().contains(p)
 
@@ -348,6 +392,11 @@ class PageView(QGraphicsView):
       self.stamp_size_pt = size
       self.stampSizeChanged.emit(size)
 
+  def _remember_balloon_size(self, size: float):
+    if abs(size - self.balloon_size_pt) > 1e-3:
+      self.balloon_size_pt = size
+      self.balloonSizeChanged.emit(size)
+
   def _handle_at(self, pos) -> MarkItem | None:
     """游標下是否為已選取戳記的右下角縮放把手。"""
     for item in self.scene().selectedItems():
@@ -359,12 +408,45 @@ class PageView(QGraphicsView):
         return item
     return None
 
+  def _anchor_at(self, pos) -> BalloonItem | None:
+    """游標下是否為球標的引線端點（已選取的球標優先）。"""
+    items = [it for it in self.items_by_id.values() if isinstance(it, BalloonItem)]
+    for item in sorted(items, key=lambda it: not it.isSelected()):
+      a = item.anchor()
+      if a is None:
+        continue
+      p = self.mapFromScene(a)
+      if abs(p.x() - pos.x()) <= ANCHOR_HIT_PX and abs(p.y() - pos.y()) <= ANCHOR_HIT_PX:
+        return item
+    return None
+
+  def _finish_anchor_drag(self):
+    item, self._anchor_item = self._anchor_item, None
+    self.viewport().setCursor(self._idle_cursor())
+    m = self.ctl.get(item.mark_id)
+    a = item.anchor()
+    if not m or a is None:
+      return
+    p = fitz.Point(a.x(), a.y()) * self.doc.derotation_matrix(m.page)
+    new = [round(p.x, 3), round(p.y, 3)]
+    if new != m.insp.get("anchor"):
+      self.ctl.update_marks([m.id], "移動球標引線端點", insp={**m.insp, "anchor": new})
+
   def mousePressEvent(self, e):
     if (e.button() == Qt.MouseButton.LeftButton and self.tool == TOOL_SELECT
         and not self._space):
-      item = self._handle_at(e.position().toPoint())
+      pos = e.position().toPoint()
+      item = self._handle_at(pos)
       if item is not None:
         self._resize_item = item
+        self.hover_bar.hide()
+        e.accept()
+        return
+      balloon = self._anchor_at(pos)
+      if balloon is not None:
+        self._anchor_item = balloon
+        self.scene().clearSelection()
+        balloon.setSelected(True)
         self.hover_bar.hide()
         e.accept()
         return
@@ -422,16 +504,30 @@ class PageView(QGraphicsView):
       self._drag_resize(self.mapToScene(e.position().toPoint()))
       e.accept()
       return
+    if self._anchor_item is not None:
+      p = self.mapToScene(e.position().toPoint())
+      if self.page_item:
+        page = self.page_item.boundingRect()
+        p = QPointF(min(max(p.x(), page.left()), page.right()),
+                    min(max(p.y(), page.top()), page.bottom()))
+      self._anchor_item.set_anchor(p)
+      e.accept()
+      return
     super().mouseMoveEvent(e)
     self._update_handle_cursor(e)
     self._update_hover(e)
 
   def _update_handle_cursor(self, e):
     pos = e.position().toPoint()
-    over = (self.tool == TOOL_SELECT and e.buttons() == Qt.MouseButton.NoButton
-            and self._handle_at(pos) is not None)
+    idle = self.tool == TOOL_SELECT and e.buttons() == Qt.MouseButton.NoButton
+    cursor = None
+    if idle and self._handle_at(pos) is not None:
+      cursor = Qt.CursorShape.SizeFDiagCursor
+    elif idle and self._anchor_at(pos) is not None:
+      cursor = Qt.CursorShape.SizeAllCursor
+    over = cursor is not None
     if over:
-      self.viewport().setCursor(Qt.CursorShape.SizeFDiagCursor)
+      self.viewport().setCursor(cursor)
     elif self._on_handle:
       item = self._mark_at(pos)
       self.viewport().setCursor(item.cursor() if item else self._idle_cursor())
@@ -456,7 +552,10 @@ class PageView(QGraphicsView):
     new_rect = self.display_to_mark_rect(r)
     if any(abs(a - b) > 1e-3 for a, b in zip(new_rect, m.rect)):
       self.ctl.update_marks([m.id], "調整標記大小", rect=new_rect)
-      self._remember_stamp_size(r.width())
+      if m.kind == KIND_BALLOON:
+        self._remember_balloon_size(r.width())
+      else:
+        self._remember_stamp_size(r.width())
 
   # ---- 文字框浮動工具列 ----
   def _update_hover(self, e):
@@ -506,6 +605,10 @@ class PageView(QGraphicsView):
       self._finish_resize()
       e.accept()
       return
+    if self._anchor_item is not None and e.button() == Qt.MouseButton.LeftButton:
+      self._finish_anchor_drag()
+      e.accept()
+      return
     if self._pan_from is not None and e.button() in (Qt.MouseButton.MiddleButton,
                                                       Qt.MouseButton.LeftButton):
       self._pan_from = None
@@ -517,7 +620,13 @@ class PageView(QGraphicsView):
       self.scene().removeItem(self._draw_item)
       self._draw_item = None
       min_pt = 4 / self.current_scale()
-      if r.width() >= min_pt and r.height() >= min_pt:
+      big = r.width() >= min_pt and r.height() >= min_pt
+      if self.tool == TOOL_BALLOON:
+        if big:
+          self.place_balloon(rect=r)
+        elif self._on_page(self._draw_start):
+          self.place_balloon(point=self._draw_start)
+      elif big:
         kind = KIND_ELLIPSE if self.tool == TOOL_ELLIPSE else KIND_RECT
         self._create_mark(kind, STATUS_NONE, r)
       e.accept()
@@ -525,6 +634,82 @@ class PageView(QGraphicsView):
     super().mouseReleaseEvent(e)
     if self.tool == TOOL_SELECT:
       self._commit_moves()
+
+  # ---- 檢驗球標 ----
+  def general_class(self) -> str | None:
+    return self.doc.general_class() if self.doc else None
+
+  def _source_text(self, rect: QRectF | None, point: QPointF | None) -> SourceText:
+    """擷取尺寸文字（PDF 文字 → OCR）；範圍為未旋轉的頁面座標。"""
+    page = self.doc.base[self.pno]
+    derot = self.doc.derotation_matrix(self.pno)
+    with _WaitCursor():
+      if rect is not None:
+        src = (fitz.Rect(rect.left(), rect.top(), rect.right(), rect.bottom()) * derot).normalize()
+        return find_text(page, rect=src)
+      p = fitz.Point(point.x(), point.y()) * derot
+      return find_text(page, point=p, click_tolerance=6 / self.current_scale())
+
+  def parse_spec(self, text: str, source: str = SOURCE_MANUAL,
+                 warnings: list[str] | None = None) -> dict:
+    spec = tolerance.parse(text, self.general_class())
+    spec.warnings = [*(warnings or []), *spec.warnings]
+    return {**spec.to_insp(), "text_source": source}
+
+  def place_balloon(self, rect: QRectF | None = None, point: QPointF | None = None) -> str | None:
+    """框選或單擊尺寸後放置球標：擷取文字、解析公差，球標放在文字右上方，引線指向文字。"""
+    if not self.doc or not self.page_item:
+      return None
+    found = self._source_text(rect, point)
+    src = found.rect
+    disp = (src * self.doc.rotation_matrix(self.pno)).normalize()
+    size = self.balloon_size_pt or BALLOON_SCREEN_PX / self.current_scale()
+    self._remember_balloon_size(size)
+    page = self.page_item.boundingRect()
+    cx = min(max(disp.x1 + size * BALLOON_GAP, page.left() + size / 2), page.right() - size / 2)
+    cy = min(max(disp.y0 - size * BALLOON_GAP, page.top() + size / 2), page.bottom() - size / 2)
+    ax = min(max(cx, disp.x0), disp.x1)
+    ay = min(max(cy, disp.y0), disp.y1)
+    anchor = fitz.Point(ax, ay) * self.doc.derotation_matrix(self.pno)
+    insp = {**self.parse_spec(found.text, found.source, found.warnings),
+            "seq": self.ctl.next_balloon_seq(),
+            "anchor": [round(anchor.x, 3), round(anchor.y, 3)],
+            "src": [round(v, 3) for v in (src.x0, src.y0, src.x1, src.y1)]}
+    m = Mark(page=self.pno, kind=KIND_BALLOON, checker=self.checker, insp=insp,
+             rect=self.display_to_mark_rect(QRectF(cx - size / 2, cy - size / 2, size, size)))
+    self.ctl.add_mark(m)
+    item = self.items_by_id.get(m.id)
+    if item:
+      self.scene().clearSelection()
+      item.setSelected(True)
+    self.balloonCreated.emit(m.id)
+    if found.source == SOURCE_NONE:
+      self.balloonNeedsInput.emit(m.id)
+    return m.id
+
+  def set_balloon_text(self, mid: str, text: str):
+    """使用者自行輸入規格文字（保留球號、引線、量具與備註）。"""
+    m = self.ctl.get(mid)
+    if not m:
+      return
+    keep = {k: m.insp[k] for k in KEEP_ON_REPARSE if k in m.insp}
+    self.ctl.update_marks([mid], "輸入球標規格", insp={**self.parse_spec(text), **keep})
+
+  def reextract_balloon(self, mid: str):
+    """依當初框選的範圍重新擷取文字與公差（保留球號、引線、量具與備註）。"""
+    m = self.ctl.get(mid)
+    if not m or m.kind != KIND_BALLOON or not self.doc:
+      return
+    src = m.insp.get("src")
+    if not src:
+      return
+    page = self.doc.base[m.page]
+    r = fitz.Rect(src)
+    with _WaitCursor():
+      found = find_text(page, point=r.tl) if r.is_empty else find_text(page, rect=r)
+    keep = {k: m.insp[k] for k in KEEP_ON_REPARSE if k in m.insp}
+    self.ctl.update_marks([mid], "重新擷取球標文字",
+                          insp={**self.parse_spec(found.text, found.source, found.warnings), **keep})
 
   # ---- 文字標記 ----
   def default_text_font_pt(self) -> float:
