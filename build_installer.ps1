@@ -17,13 +17,19 @@ if (-not $iscc) {
 
 $version = (Select-String -Path app\main_window.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
 
+# OCR：只打包 tesseract.exe 需要的 DLL 與英文語言資料（需先安裝 Tesseract，或以 TESSERACT_DIR 指定位置）
+.\.venv\Scripts\python tools\stage_tesseract.py build\ocr\tesseract
+if ($LASTEXITCODE -ne 0) { throw "複製 Tesseract 失敗" }
+
 # 安裝版用資料夾模式（onedir），啟動時不必每次解壓縮，比單一 exe 快
-.\.venv\Scripts\pyinstaller `
+# 用 python -m：venv 搬移過資料夾時 pyinstaller.exe 的啟動路徑會失效
+.\.venv\Scripts\python -m PyInstaller `
   --noconfirm --clean `
   --onedir --windowed `
   --name DrawCheckPro `
   --icon app\resources\app.ico `
   --add-data "app\resources\app_icon.png;app\resources" `
+  --add-data "build\ocr\tesseract;tesseract" `
   --exclude-module tkinter `
   --exclude-module pytest `
   --exclude-module PySide6.QtNetwork `

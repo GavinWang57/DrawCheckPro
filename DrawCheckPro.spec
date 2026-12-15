@@ -5,7 +5,7 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('app/resources/app_icon.png', 'app/resources')],
+    datas=[('app/resources/app_icon.png', 'app/resources'), ('build/ocr/tesseract', 'tesseract')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
